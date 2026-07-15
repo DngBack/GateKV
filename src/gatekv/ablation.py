@@ -40,12 +40,69 @@ def mask_kv_token_at_layer(model: nn.Module, layer_idx: int, kv_position: int):
         handle.remove()
 
 
+@contextmanager
+def mask_evicted_positions_at_layer(model: nn.Module, layer_idx: int, keep_mask: torch.Tensor):
+    """Generalizes `mask_kv_token_at_layer` to many positions at once: while active, the
+    attention layer at `layer_idx` cannot attend to any position where `keep_mask` (shape
+    (seq_len,), bool) is False, from any query position after it. Vectorized (no per-position
+    hook/forward pass) so it's cheap enough for a retention-ratio sweep."""
+    layer = model.model.layers[layer_idx]
+    if not layer.is_attention_layer:
+        raise ValueError(f"layer {layer_idx} is not an attention layer")
+
+    seq_len = keep_mask.shape[0]
+    evicted_positions = (~keep_mask).nonzero(as_tuple=True)[0]
+
+    def pre_hook(module: nn.Module, args: tuple, kwargs: dict):
+        mask = kwargs["attention_mask"].clone()
+        device = mask.device
+        if evicted_positions.numel() > 0:
+            evicted = evicted_positions.to(device)
+            q_idx = torch.arange(seq_len, device=device).view(1, 1, seq_len, 1)
+            j_idx = evicted.view(1, 1, 1, -1)
+            future = q_idx > j_idx  # (1, 1, seq_len, num_evicted): mask only queries after each
+            min_val = torch.finfo(mask.dtype).min
+            col = mask[:, :, :, evicted]
+            mask[:, :, :, evicted] = torch.where(future, torch.full_like(col, min_val), col)
+        kwargs["attention_mask"] = mask
+        return args, kwargs
+
+    handle = layer.self_attn.register_forward_pre_hook(pre_hook, with_kwargs=True)
+    try:
+        yield
+    finally:
+        handle.remove()
+
+
 @dataclass
 class RegretResult:
     layer_idx: int
     kv_position: int
     kl: float
     nll_delta: float
+
+
+def kl_and_nll_delta(
+    input_ids: torch.Tensor,
+    baseline_logits: torch.Tensor,
+    masked_logits: torch.Tensor,
+    q_start: int,
+    q_end: int,
+) -> tuple[float, float]:
+    """KL(base || masked) and ΔNLL, averaged over logit positions [q_start, q_end] (inclusive;
+    each predicts the token immediately after it). Shared by single-token and multi-token
+    (layer-sweep) regret measurement."""
+    base = baseline_logits[:, q_start : q_end + 1, :].float()
+    masked = masked_logits[:, q_start : q_end + 1, :].float()
+
+    base_logp = torch.log_softmax(base, dim=-1)
+    masked_logp = torch.log_softmax(masked, dim=-1)
+    kl = torch.sum(base_logp.exp() * (base_logp - masked_logp), dim=-1).mean().item()
+
+    targets = input_ids[:, q_start + 1 : q_end + 2]
+    base_nll = -base_logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1).mean().item()
+    masked_nll = -masked_logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1).mean().item()
+    return kl, masked_nll - base_nll
 
 
 @torch.inference_mode()
@@ -78,16 +135,5 @@ def measure_causal_regret(
     with mask_kv_token_at_layer(model, layer_idx, kv_position):
         masked_logits = model(input_ids=input_ids).logits
 
-    base = baseline_logits[:, q_start : q_end + 1, :].float()
-    masked = masked_logits[:, q_start : q_end + 1, :].float()
-
-    base_logp = torch.log_softmax(base, dim=-1)
-    masked_logp = torch.log_softmax(masked, dim=-1)
-    kl = torch.sum(base_logp.exp() * (base_logp - masked_logp), dim=-1).mean().item()
-
-    targets = input_ids[:, q_start + 1 : q_end + 2]
-    base_nll = -base_logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1).mean().item()
-    masked_nll = -masked_logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1).mean().item()
-    nll_delta = masked_nll - base_nll
-
+    kl, nll_delta = kl_and_nll_delta(input_ids, baseline_logits, masked_logits, q_start, q_end)
     return RegretResult(layer_idx=layer_idx, kv_position=kv_position, kl=kl, nll_delta=nll_delta)
