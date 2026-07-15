@@ -121,6 +121,33 @@ forward pass độc lập (chỉ khác `attention_mask`) thành 1 pass batch=N
 shard chạy song song nhiều GPU (`--num-shards`/`--device` + `scripts/merge_shards.py`). Tổng cộng:
 **3 phút 44 giây → 32 giây** cho một lần chạy validation 6 ví dụ trên 1 GPU H200.
 
+### Kiểm tra khả thi tích hợp vLLM (cập nhật đánh giá ban đầu)
+
+Sau khi hoàn thành M1-M6, đã làm một kiểm tra khả thi riêng (venv độc lập tại
+`experiments/vllm_check/`, không đụng vào venv nghiên cứu chính) để xác nhận lại — bằng thực
+nghiệm, không chỉ dựa vào nghiên cứu gián tiếp trước đó — khả năng tích hợp vLLM. Kết quả
+(`experiments/vllm_check/README.md` có chi tiết đầy đủ):
+
+- **LFM2 chạy đúng trong vLLM 0.25.1**, cả backend `FLASH_ATTN` mặc định lẫn `FLEX_ATTENTION`.
+- **Phát hiện mới, tích cực hơn đánh giá ban đầu:** `FlexAttentionImpl.forward()` đọc thuộc tính
+  `logical_mask_mod` **trực tiếp trên module Attention của từng layer** mỗi lần gọi — đây là một
+  điểm mở rộng chính thức (không phải hack) để implement custom per-token KV masking (phần "ghi"
+  của eviction policy) mà **không cần viết kernel attention mới**. Điều này khác với đánh giá ban
+  đầu ("custom FlexAttention mask_mod = effort cao, không có prior-art") — quyết định nền tảng
+  dùng HF transformers cho giai đoạn characterization vẫn đúng, nhưng bức tranh cho giai đoạn
+  serving sau này lạc quan hơn.
+- **Vẫn không giải quyết được phần "đọc"** — FlexAttention là fused kernel, không bao giờ trả về
+  ma trận attention sau softmax, nên vẫn cần HF eager mode (hoặc quyết định tính trước offline) để
+  tính điểm attention-received.
+- **Ràng buộc:** dùng full CUDA graph capture thì mọi layer phải chung 1 `logical_mask_mod` —
+  muốn mask khác nhau theo layer phải tắt full-graph capture, đánh đổi throughput.
+
+**Ý nghĩa cho định hướng:** không phải "làm lại characterization study trong vLLM" — hạn chế phần
+đọc vẫn còn, và kết quả characterization study chưa được validate đủ quy mô (mục 4-5). Nhưng mở
+ra một thí nghiệm "phase 2" khả thi: dùng pipeline scoring HF đã có để quyết định offline nên giữ
+token KV nào cho một prompt cụ thể, rồi serve prompt đó qua vLLM với `logical_mask_mod` áp quyết
+định đó — đo throughput/memory thật, mà không cần vLLM tự tính điểm gì cả. Xem mục 6.3.
+
 ## 4. Kết quả hiện tại (quy mô pipeline-validation, KHÔNG phải kết luận cuối cùng)
 
 | Predictor | AUC (350M, 6 ví dụ) | AUC (1.2B, 3 ví dụ) |
@@ -186,10 +213,12 @@ shard chạy song song nhiều GPU (`--num-shards`/`--device` + `scripts/merge_s
 
 ### 6.3. Dài hạn — nếu kết quả trung hạn vẫn tích cực
 
-- Port policy đã kiểm chứng sang vLLM (dùng `vllm/model_executor/models/lfm2.py` làm template,
-  đo throughput/latency thật) — đây là lúc câu hỏi "vLLM có phù hợp không" mới thực sự đặt ra,
-  và lúc đó cần cẩn thận với đúng loại bug đồng bộ host-device đã gặp ở mục 3 (worse: vLLM phục
-  vụ nhiều request đồng thời, chi phí sync nhân theo số request).
+- Port policy đã kiểm chứng sang vLLM. Đã xác nhận khả thi (mục 3, `experiments/vllm_check/`):
+  dùng `logical_mask_mod` trên module Attention (`FlexAttentionImpl`, cần backend
+  `FLEX_ATTENTION`, tắt full CUDA graph nếu muốn mask khác nhau theo layer) để áp policy đã quyết
+  định offline — đo throughput/latency thật so với full-KV. Vẫn cần cẩn thận với đúng loại bug
+  đồng bộ host-device đã gặp ở mục 3 khi viết code Python xung quanh (worse: vLLM phục vụ nhiều
+  request đồng thời, chi phí sync nhân theo số request).
 - Nếu RQ2-RQ4 cho kết quả âm (ShortConv không có giá trị gia tăng sau kiểm soát), chuyển hướng
   sang: (a) local KV reconstructability thay gate magnitude, (b) dùng thống kê ShortConv tổng hợp
   chỉ để phân bổ ngân sách theo layer (không chọn từng token), (c) kết hợp key/value geometry
