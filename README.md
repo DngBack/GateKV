@@ -51,6 +51,9 @@ src/gatekv/
 scripts/
   m1_verify.py .. m4_verify.py   # per-milestone verification (shape/sanity/directionality checks)
   run_characterization.py         # end-to-end pipeline: features -> sampling -> ablation -> predictors -> figures
+  merge_shards.py                  # combine outputs from --num-shards parallel runs
+  verify_batching.py                # batched vs. sequential ablation/sweep results must match
+  profile_one_example.py             # per-stage wall-clock breakdown for one example
 tests/                             # model-free unit tests for the pure math (features, attention stats, sampling)
 ```
 
@@ -91,6 +94,41 @@ To validate findings transfer to the 1.2B checkpoint (M6):
 uv run python scripts/run_characterization.py \
   --checkpoint LiquidAI/LFM2-1.2B --out-dir results/m6 --n-per-condition 1
 ```
+
+To split a larger run across multiple GPUs, run one process per shard with a different
+`--device`/`--out-dir`, then combine:
+
+```bash
+uv run python scripts/run_characterization.py --num-shards 2 --shard-index 0 --device cuda:0 --out-dir results/shard0 &
+uv run python scripts/run_characterization.py --num-shards 2 --shard-index 1 --device cuda:1 --out-dir results/shard1 &
+wait
+uv run python scripts/merge_shards.py --shard-dirs results/shard0 results/shard1 --out-dir results/merged
+```
+
+## Performance
+
+Two things dominate wall-clock time, in order:
+
+1. **A host-device sync bug in `sampling.assign_quadrants`** — comparing a Python float against
+   a still-on-GPU 0-dim tensor inside a per-token loop forces a sync on every comparison. Fixed
+   by calling `.item()` once before the loop; this alone was a **~47x** speedup of the sampling
+   stage (15.9s → 0.34s per example in `scripts/profile_one_example.py`).
+2. **Batching independent forward passes that share the same `input_ids`.** Each sampled-token
+   ablation (`ablation.measure_causal_regret_batch`) and each retention ratio in the layer sweep
+   (`layer_sweep.sweep_layer_sensitivity`) only differs in its `attention_mask`, so many are
+   evaluated in one batched forward pass (`--max-batch-size`, default 16) instead of one pass
+   each — roughly 2-4x on top of the fix above. `layer_sweep` also reuses each layer's
+   already-computed attention-received score as its retention ranking instead of recomputing it
+   via a redundant extra instrumented forward pass.
+
+Combined, a 6-example validation run (`--n-per-condition 2`) on LFM2-350M went from **3m44s to
+32s** (measured on a single H200). `scripts/verify_batching.py` checks the batched code paths
+produce the same results (within bf16 tolerance) as the original one-pass-per-item versions.
+Multi-GPU sharding (above) adds roughly another Nx for N GPUs, on top of that.
+
+If profiling a further scale-up, `scripts/profile_one_example.py` gives a per-stage timing
+breakdown — worth re-running before assuming a new bottleneck is forward-pass compute rather
+than another host-device sync or similar accidental serialization.
 
 ## Decision criterion
 

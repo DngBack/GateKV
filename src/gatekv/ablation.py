@@ -41,29 +41,68 @@ def mask_kv_token_at_layer(model: nn.Module, layer_idx: int, kv_position: int):
 
 
 @contextmanager
-def mask_evicted_positions_at_layer(model: nn.Module, layer_idx: int, keep_mask: torch.Tensor):
-    """Generalizes `mask_kv_token_at_layer` to many positions at once: while active, the
-    attention layer at `layer_idx` cannot attend to any position where `keep_mask` (shape
-    (seq_len,), bool) is False, from any query position after it. Vectorized (no per-position
-    hook/forward pass) so it's cheap enough for a retention-ratio sweep."""
+def mask_many_kv_tokens_at_layer(model: nn.Module, layer_idx: int, kv_positions: list[int]):
+    """Batched generalization of `mask_kv_token_at_layer`: while active, a forward pass with
+    batch size len(kv_positions) has batch item b's KV position kv_positions[b] masked (from
+    queries after it) — a *different* single-token ablation per batch item, computed in one
+    forward pass instead of one pass per position."""
     layer = model.model.layers[layer_idx]
     if not layer.is_attention_layer:
         raise ValueError(f"layer {layer_idx} is not an attention layer")
 
-    seq_len = keep_mask.shape[0]
-    evicted_positions = (~keep_mask).nonzero(as_tuple=True)[0]
+    def pre_hook(module: nn.Module, args: tuple, kwargs: dict):
+        base_mask = kwargs["attention_mask"]
+        seq_len = base_mask.shape[-1]
+        n = len(kv_positions)
+        device = base_mask.device
+        mask = base_mask.expand(n, *base_mask.shape[1:]).clone()
+
+        b_idx = torch.arange(n, device=device).view(n, 1).expand(n, seq_len)
+        row_idx = torch.arange(seq_len, device=device).view(1, seq_len).expand(n, seq_len)
+        col_idx = torch.tensor(kv_positions, device=device).view(n, 1).expand(n, seq_len)
+        future = row_idx > col_idx
+
+        current = mask[b_idx, 0, row_idx, col_idx]
+        min_val = torch.finfo(mask.dtype).min
+        mask[b_idx, 0, row_idx, col_idx] = torch.where(future, torch.full_like(current, min_val), current)
+
+        kwargs["attention_mask"] = mask
+        return args, kwargs
+
+    handle = layer.self_attn.register_forward_pre_hook(pre_hook, with_kwargs=True)
+    try:
+        yield
+    finally:
+        handle.remove()
+
+
+@contextmanager
+def mask_evicted_positions_batch_at_layer(model: nn.Module, layer_idx: int, keep_masks: torch.Tensor):
+    """Generalizes `mask_kv_token_at_layer` to many positions and many independent retention
+    policies at once: while active, a forward pass with batch size keep_masks.shape[0] has batch
+    item b's evicted set (~keep_masks[b]) masked from queries after each evicted position — a
+    *different* retention policy per batch item (e.g. one per retention ratio), in one forward
+    pass instead of one pass per policy. keep_masks: (batch, seq_len) bool (a single policy is
+    just batch size 1)."""
+    layer = model.model.layers[layer_idx]
+    if not layer.is_attention_layer:
+        raise ValueError(f"layer {layer_idx} is not an attention layer")
 
     def pre_hook(module: nn.Module, args: tuple, kwargs: dict):
-        mask = kwargs["attention_mask"].clone()
-        device = mask.device
-        if evicted_positions.numel() > 0:
-            evicted = evicted_positions.to(device)
-            q_idx = torch.arange(seq_len, device=device).view(1, 1, seq_len, 1)
-            j_idx = evicted.view(1, 1, 1, -1)
-            future = q_idx > j_idx  # (1, 1, seq_len, num_evicted): mask only queries after each
-            min_val = torch.finfo(mask.dtype).min
-            col = mask[:, :, :, evicted]
-            mask[:, :, :, evicted] = torch.where(future, torch.full_like(col, min_val), col)
+        base_mask = kwargs["attention_mask"]
+        n, seq_len = keep_masks.shape
+        device = base_mask.device
+        mask = base_mask.expand(n, *base_mask.shape[1:]).clone()
+
+        row_idx = torch.arange(seq_len, device=device).view(1, seq_len, 1)
+        col_idx = torch.arange(seq_len, device=device).view(1, 1, seq_len)
+        future = row_idx > col_idx  # (1, seq_len, seq_len)
+        evict = (~keep_masks.to(device)).view(n, 1, seq_len)  # (n, 1, seq_len)
+        should_mask = future & evict  # (n, seq_len, seq_len)
+
+        min_val = torch.finfo(mask.dtype).min
+        mask[:, 0] = torch.where(should_mask, torch.full_like(mask[:, 0], min_val), mask[:, 0])
+
         kwargs["attention_mask"] = mask
         return args, kwargs
 
@@ -137,3 +176,46 @@ def measure_causal_regret(
 
     kl, nll_delta = kl_and_nll_delta(input_ids, baseline_logits, masked_logits, q_start, q_end)
     return RegretResult(layer_idx=layer_idx, kv_position=kv_position, kl=kl, nll_delta=nll_delta)
+
+
+@torch.inference_mode()
+def measure_causal_regret_batch(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    layer_idx: int,
+    kv_positions: list[int],
+    baseline_logits: torch.Tensor,
+    query_end: int | None = None,
+    max_batch_size: int = 16,
+) -> list[RegretResult]:
+    """Batched version of `measure_causal_regret`: ablates every position in `kv_positions` at
+    the same layer, `max_batch_size` at a time, instead of one forward pass per position — the
+    main cost of the ablation stage, so this is where batching matters most. Each position's
+    regret window still starts at its own kv_position + 1 (can't share one window across
+    different kv_positions) through a shared `query_end` (defaults to the end of the sequence).
+
+    `max_batch_size` bounds peak memory: attention-weight tensors scale with
+    batch_size * seq_len^2, so it's capped rather than batching everything in one shot.
+    """
+    seq_len = input_ids.shape[1]
+    q_end = seq_len - 2 if query_end is None else min(query_end, seq_len - 2)
+
+    results: list[RegretResult] = []
+    for chunk_start in range(0, len(kv_positions), max_batch_size):
+        chunk = kv_positions[chunk_start : chunk_start + max_batch_size]
+        n = len(chunk)
+        batched_ids = input_ids.expand(n, -1)
+
+        with mask_many_kv_tokens_at_layer(model, layer_idx, chunk):
+            masked_logits = model(input_ids=batched_ids).logits  # (n, seq_len, vocab)
+
+        for i, kv_position in enumerate(chunk):
+            q_start = kv_position + 1
+            if q_start > q_end:
+                results.append(RegretResult(layer_idx=layer_idx, kv_position=kv_position, kl=0.0, nll_delta=0.0))
+                continue
+            kl, nll_delta = kl_and_nll_delta(
+                input_ids, baseline_logits, masked_logits[i : i + 1], q_start, q_end
+            )
+            results.append(RegretResult(layer_idx=layer_idx, kv_position=kv_position, kl=kl, nll_delta=nll_delta))
+    return results

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from gatekv.ablation import kl_and_nll_delta, mask_evicted_positions_at_layer
+from gatekv.ablation import kl_and_nll_delta, mask_evicted_positions_batch_at_layer
 from gatekv.hooks import Instrumentation
 
 
@@ -51,11 +51,18 @@ def sweep_layer_sensitivity(
     query_start: int | None = None,
     query_end: int | None = None,
     retention_scores: torch.Tensor | None = None,
+    max_batch_size: int = 16,
 ) -> list[LayerSweepResult]:
     """For each ratio, keeps only the top `ratio * seq_len` KV positions at `layer_idx` (by
-    `retention_scores`, computed once via `compute_retention_scores` if not passed in — reused
-    across ratios since the ranking doesn't depend on the ratio) and measures KL/NLL regret over
-    [query_start, query_end] against `baseline_logits`. ratio=1.0 keeps everything (a no-op)."""
+    `retention_scores` — pass in an already-computed score, e.g. from the same instrumented
+    forward pass used to build features elsewhere, to avoid recomputing it here via
+    `compute_retention_scores`) and measures KL/NLL regret over [query_start, query_end] against
+    `baseline_logits`. ratio=1.0 keeps everything (a no-op).
+
+    All ratios (up to `max_batch_size` at a time) are evaluated in a single batched forward pass
+    rather than one pass per ratio, since they share the same input_ids and only differ in which
+    positions get evicted.
+    """
     seq_len = input_ids.shape[1]
     q_start = 0 if query_start is None else query_start
     q_end = seq_len - 2 if query_end is None else min(query_end, seq_len - 2)
@@ -64,17 +71,23 @@ def sweep_layer_sensitivity(
         retention_scores = compute_retention_scores(model, input_ids, layer_idx)
     order = torch.argsort(retention_scores, descending=True)
 
-    results = []
-    for ratio in ratios:
-        keep_count = max(1, min(seq_len, int(round(ratio * seq_len))))
-        keep_mask = torch.zeros(seq_len, dtype=torch.bool, device=retention_scores.device)
-        keep_mask[order[:keep_count]] = True
+    keep_counts = [max(1, min(seq_len, int(round(ratio * seq_len)))) for ratio in ratios]
+    keep_masks = torch.zeros(len(ratios), seq_len, dtype=torch.bool, device=retention_scores.device)
+    for b, keep_count in enumerate(keep_counts):
+        keep_masks[b, order[:keep_count]] = True
 
-        with mask_evicted_positions_at_layer(model, layer_idx, keep_mask):
-            masked_logits = model(input_ids=input_ids).logits
+    results: list[LayerSweepResult] = []
+    for chunk_start in range(0, len(ratios), max_batch_size):
+        chunk_ratios = ratios[chunk_start : chunk_start + max_batch_size]
+        chunk_keep_counts = keep_counts[chunk_start : chunk_start + max_batch_size]
+        chunk_masks = keep_masks[chunk_start : chunk_start + max_batch_size]
 
-        kl, nll_delta = kl_and_nll_delta(input_ids, baseline_logits, masked_logits, q_start, q_end)
-        results.append(
-            LayerSweepResult(layer_idx=layer_idx, ratio=ratio, num_kept=keep_count, kl=kl, nll_delta=nll_delta)
-        )
+        with mask_evicted_positions_batch_at_layer(model, layer_idx, chunk_masks):
+            masked_logits = model(input_ids=input_ids.expand(len(chunk_ratios), -1)).logits
+
+        for i, (ratio, keep_count) in enumerate(zip(chunk_ratios, chunk_keep_counts)):
+            kl, nll_delta = kl_and_nll_delta(input_ids, baseline_logits, masked_logits[i : i + 1], q_start, q_end)
+            results.append(
+                LayerSweepResult(layer_idx=layer_idx, ratio=ratio, num_kept=keep_count, kl=kl, nll_delta=nll_delta)
+            )
     return results

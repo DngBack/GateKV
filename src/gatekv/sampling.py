@@ -26,8 +26,11 @@ def assign_quadrants(attention_score: torch.Tensor, novelty_score: torch.Tensor)
     `torch.Tensor.median()`, which returns the *lower* of the two middle values for even-length
     inputs — with duplicate/tied scores that can push every element onto the "high" side.
     """
-    attn_median = torch.quantile(attention_score.float(), 0.5)
-    novelty_median = torch.quantile(novelty_score.float(), 0.5)
+    # .item() *before* the loop: comparing a Python float against a still-on-device 0-dim CUDA
+    # tensor inside a per-token loop forces a host-device sync on every comparison — this alone
+    # was the dominant cost of the whole sampling stage (seconds, vs. microseconds once fixed).
+    attn_median = torch.quantile(attention_score.float(), 0.5).item()
+    novelty_median = torch.quantile(novelty_score.float(), 0.5).item()
     labels = []
     for a, n in zip(attention_score.tolist(), novelty_score.tolist()):
         a_label = "high_attn" if a >= attn_median else "low_attn"

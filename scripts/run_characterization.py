@@ -10,6 +10,7 @@ code with larger constants below.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 
@@ -18,7 +19,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from gatekv import features as feat
-from gatekv.ablation import measure_causal_regret
+from gatekv.ablation import measure_causal_regret_batch
 from gatekv.data.synthetic import build_eval_text, generate_batch
 from gatekv.hooks import Instrumentation
 from gatekv.layer_sweep import sweep_layer_sensitivity
@@ -78,7 +79,9 @@ def compute_layer_features(model, instr: Instrumentation, attn_idx: int, conv_id
     }
 
 
-def build_rows_for_example(model, tokenizer, example, attn_layer_indices, layer_types, seed, ablation_budget_per_layer):
+def build_rows_for_example(
+    model, tokenizer, example, attn_layer_indices, layer_types, seed, ablation_budget_per_layer, max_batch_size
+):
     eval_text, _, _ = build_eval_text(example)
     encoding = tokenizer(eval_text, return_tensors="pt")
     input_ids = encoding.input_ids.to(model.device)
@@ -101,8 +104,14 @@ def build_rows_for_example(model, tokenizer, example, attn_layer_indices, layer_
         samples = sample_tokens_across_quadrants(
             lf["attn_sum"], lf["novelty"], budget=ablation_budget_per_layer, seed=seed, max_kv_position=max_kv_position
         )
-        for s in samples:
-            r = measure_causal_regret(model, input_ids, attn_idx, s.kv_position, baseline_logits)
+        # all sampled tokens at this layer share the same input_ids/layer_idx and only differ in
+        # which KV position is masked, so ablate them in (chunked) batches rather than one
+        # forward pass per token.
+        kv_positions = [s.kv_position for s in samples]
+        regrets = measure_causal_regret_batch(
+            model, input_ids, attn_idx, kv_positions, baseline_logits, max_batch_size=max_batch_size
+        )
+        for s, r in zip(samples, regrets):
             rows.append(
                 {
                     "example_id": example.example_id,
@@ -152,23 +161,36 @@ def main() -> None:
     parser.add_argument("--min-tokens", type=int, default=600)
     parser.add_argument("--max-tokens", type=int, default=900)
     parser.add_argument("--ablation-budget-per-layer", type=int, default=16)
+    parser.add_argument("--max-batch-size", type=int, default=16, help="ablations/ratios per forward pass")
+    parser.add_argument("--device", default=None, help="e.g. cuda:0, cuda:1; default picks cuda if available")
+    parser.add_argument("--num-shards", type=int, default=1, help="split examples across N independent runs")
+    parser.add_argument("--shard-index", type=int, default=0, help="which shard this process handles (0-based)")
     args = parser.parse_args()
+    assert 0 <= args.shard_index < args.num_shards
 
     out_dir = args.out_dir
     os.makedirs(out_dir, exist_ok=True)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
     model = AutoModelForCausalLM.from_pretrained(args.checkpoint, attn_implementation="eager", dtype=torch.bfloat16).to(device)
     model.eval()
 
     layer_types = model.config.layer_types
     attn_layer_indices = [i for i, t in enumerate(layer_types) if t == "full_attention"]
-    print(f"checkpoint={args.checkpoint}: {len(attn_layer_indices)} attention layers at {attn_layer_indices}")
+    print(f"checkpoint={args.checkpoint} device={device}: {len(attn_layer_indices)} attention layers at {attn_layer_indices}")
 
-    examples = generate_batch(
+    all_examples = generate_batch(
         tokenizer, n_per_condition=args.n_per_condition, min_tokens=args.min_tokens, max_tokens=args.max_tokens, seed=SEED
     )
-    print(f"generated {len(examples)} synthetic examples ({args.n_per_condition} per condition)")
+    # sharding splits the *generated* list deterministically (same seed every shard), so shards
+    # partition the same overall example set rather than each generating their own — run this
+    # script `--num-shards N --shard-index 0..N-1` on separate devices/processes in parallel,
+    # then combine with scripts/merge_shards.py.
+    examples = all_examples[args.shard_index :: args.num_shards]
+    print(
+        f"generated {len(all_examples)} synthetic examples total "
+        f"({args.n_per_condition} per condition); this shard handles {len(examples)}"
+    )
 
     all_rows = []
     heatmaps = []
@@ -177,12 +199,20 @@ def main() -> None:
         print(f"[{i + 1}/{len(examples)}] {ex.example_id} ({ex.condition})")
         rows, input_ids, baseline_logits, layer_features, seq_len = build_rows_for_example(
             model, tokenizer, ex, attn_layer_indices, layer_types, seed=SEED + i,
-            ablation_budget_per_layer=args.ablation_budget_per_layer,
+            ablation_budget_per_layer=args.ablation_budget_per_layer, max_batch_size=args.max_batch_size,
         )
         all_rows.extend(rows)
 
+        # reuse each layer's already-computed attn_sum as the sweep's retention score, instead
+        # of sweep_layer_sensitivity recomputing it via its own extra instrumented forward pass.
         heatmap = {
-            layer_idx: {r.ratio: r.kl for r in sweep_layer_sensitivity(model, input_ids, baseline_logits, layer_idx, RATIOS)}
+            layer_idx: {
+                r.ratio: r.kl
+                for r in sweep_layer_sensitivity(
+                    model, input_ids, baseline_logits, layer_idx, RATIOS,
+                    retention_scores=layer_features[layer_idx]["attn_sum"], max_batch_size=args.max_batch_size,
+                )
+            }
             for layer_idx in attn_layer_indices
         }
         heatmaps.append(heatmap)
@@ -195,6 +225,8 @@ def main() -> None:
 
     df = pd.DataFrame(all_rows)
     df.to_csv(f"{out_dir}/feature_table.csv", index=False)
+    with open(f"{out_dir}/heatmaps.json", "w") as f:
+        json.dump([{str(layer): ratios for layer, ratios in h.items()} for h in heatmaps], f)
     print(f"\nfeature table: {len(df)} rows across {df['example_id'].nunique()} examples")
 
     avg_heatmap = {
@@ -228,9 +260,13 @@ def main() -> None:
     x_full = scaler.transform(full_table[ATTENTION_FEATURES + SHORTCONV_FEATURES].values)
     combined_scores = torch.tensor(combined_model.predict_proba(x_full)[:, 1])
 
-    attn_only_results = sweep_layer_sensitivity(model, input_ids, baseline_logits, pareto_layer, RATIOS)
+    attn_only_results = sweep_layer_sensitivity(
+        model, input_ids, baseline_logits, pareto_layer, RATIOS,
+        retention_scores=layer_features[pareto_layer]["attn_sum"], max_batch_size=args.max_batch_size,
+    )
     combined_results = sweep_layer_sensitivity(
-        model, input_ids, baseline_logits, pareto_layer, RATIOS, retention_scores=combined_scores
+        model, input_ids, baseline_logits, pareto_layer, RATIOS,
+        retention_scores=combined_scores, max_batch_size=args.max_batch_size,
     )
     curves = {
         "attention-only": [(r.num_kept / seq_len, r.kl) for r in attn_only_results],
@@ -240,6 +276,12 @@ def main() -> None:
     print("figure 6 (quality-memory Pareto) saved")
 
     print(f"\nall outputs written to {out_dir}/")
+    if args.num_shards > 1:
+        print(
+            f"\nNOTE: this is shard {args.shard_index}/{args.num_shards} only — its figures/AUCs "
+            "reflect just this shard's examples. Run the other shards (same --out-dir per shard, "
+            "e.g. results/shard0, results/shard1, ...) then combine with scripts/merge_shards.py."
+        )
     print("\nNOTE: this is a small pipeline-validation run (few examples, short context) — see")
     print("the project plan for the full-scale run parameters before treating results as findings.")
 
