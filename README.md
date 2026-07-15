@@ -15,8 +15,10 @@ certain information is addressable from).
 This repo tests whether scalar features derived from the ShortConv gates (B, C) and their local
 novelty/reconstructability have **incremental predictive value**, beyond attention mass alone,
 for which KV tokens can be evicted without regret. It is a research characterization study, not a
-production KV-cache compression system — see `docs`/the project plan for the full research
-design (RQ1–RQ5) this is a first minimal slice of.
+production KV-cache compression system — this is a first minimal slice of a fuller research
+design (RQ1–RQ5). See [`docs/STATUS_AND_ROADMAP.md`](docs/STATUS_AND_ROADMAP.md) (Vietnamese) for
+the full implementation log, current findings with an honest assessment of their limits, and the
+roadmap to closing them.
 
 Built on HF `transformers` (`attn_implementation="eager"` + forward hooks), not vLLM: vLLM's
 paged KV cache and fused attention kernels don't expose per-token attention probabilities or
