@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# GateKV: run outputs, HF model/dataset cache — large, regenerable, not source
+/results/*
+!/results/.gitkeep
