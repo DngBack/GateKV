@@ -220,3 +220,9 @@ __marimo__/
 # GateKV: run outputs, HF model/dataset cache — large, regenerable, not source
 /results/*
 !/results/.gitkeep
+
+# GateKV: external benchmark/trace data (large, not GateKV-specific, may be reused across
+# projects) and generated demo/result artifacts that embed that data's raw content
+/experiments/data/
+/experiments/vllm_check/demo_data*.json
+/experiments/vllm_check/result_*.json

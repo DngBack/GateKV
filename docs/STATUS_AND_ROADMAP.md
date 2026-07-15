@@ -148,41 +148,59 @@ ra một thí nghiệm "phase 2" khả thi: dùng pipeline scoring HF đã có �
 token KV nào cho một prompt cụ thể, rồi serve prompt đó qua vLLM với `logical_mask_mod` áp quyết
 định đó — đo throughput/memory thật, mà không cần vLLM tự tính điểm gì cả. Xem mục 6.3.
 
-## 4. Kết quả hiện tại (quy mô pipeline-validation, KHÔNG phải kết luận cuối cùng)
+## 4. Kết quả hiện tại
 
-| Predictor | AUC (350M, 6 ví dụ) | AUC (1.2B, 3 ví dụ) |
+### 4.1. Full-scale run (330 ví dụ: 150 tổng hợp + 180 RULER thật, LFM2-350M, 4K context)
+
+Chạy qua `scripts/run_characterization.py` với RULER tích hợp + held-out theo task type (xem mục
+3 phần "tối ưu hiệu năng" cho lý do tốc độ đủ nhanh để chạy quy mô này — ~55 phút/330 ví dụ trên 1
+GPU H200). Kết quả (`results/full_run/`, 63.360 dòng feature table):
+
+| Predictor | AUC (held-out theo example_id) | AUC (held-out theo task_type, 14 loại) |
 |---|---|---|
-| attention_only | 0.795-0.818 | 0.883 |
-| shortconv_only | 0.698 | 0.701 |
-| **combined** | **0.819-0.829** | **0.901** |
+| attention_only | 0.596 | 0.641 |
+| shortconv_only | **0.719** | **0.742** |
+| combined | **0.730** | **0.756** |
 
-(khoảng giá trị do nhiễu số học bf16 giữa các lần chạy batch khác nhau, không phải thay đổi thật)
+- **Layer heterogeneity (RQ1): tín hiệu mạnh hơn hẳn quy mô nhỏ trước đó** — layer 2 nhạy gấp
+  ~5 lần layer 14 khi nén xuống 12.5% (KL=0.741 vs 0.146), nhất quán qua cả 330 ví dụ.
+- **Bất ngờ: ShortConv-only vượt attention-only**, không chỉ là "bổ trợ gia tăng" như giả thuyết
+  ban đầu — giữ nguyên dưới cả 2 kiểu held-out (kể cả kiểu nghiêm ngặt theo task_type, nơi một số
+  loại task hoàn toàn không xuất hiện lúc train).
+- **NHƯNG có một bất cân xứng trong cách đo cần sửa trước khi tin kết luận này:** nhãn regret giờ
+  chỉ đo trên đúng đoạn câu trả lời (đúng fix từ M3), nhưng feature `attn_sum`/`attn_max` vẫn tính
+  tổng attention nhận được từ **toàn bộ** horizon = cả chuỗi (`compute_layer_features` trong
+  `scripts/run_characterization.py`, `Instrumentation(..., horizons=(seq_len,), ...)`). Với văn
+  bản ~4096 token mà câu trả lời chỉ vài token cuối, phần lớn "attention nhận được" của một token
+  đến từ các query không liên quan gì đến câu trả lời cụ thể — làm loãng tương quan giữa `attn_sum`
+  và nhãn regret. Kết quả "ShortConv thắng attention" có thể một phần là do feature attention bị
+  đo bất lợi (horizon quá rộng so với nhãn), chưa chắc là attention mass thực sự yếu hơn. **Cần
+  sửa: tính lại attention feature với horizon giới hạn quanh vùng câu trả lời** (khớp với cách đo
+  regret) rồi so sánh lại, trước khi khẳng định "ShortConv > attention".
 
-- **Layer heterogeneity (RQ1): đạt**, tín hiệu mạnh và nhất quán qua 2 checkpoint.
-- **Giá trị dự đoán gia tăng của ShortConv (RQ2-RQ4): có xu hướng đúng nhưng chưa đủ mẫu** để kết
-  luận — combined thắng attention-only ở cả 2 lần chạy, nhưng n quá nhỏ (6 và 3 ví dụ) để loại trừ
-  nhiễu thống kê.
-- **Pareto quality-vs-memory (RQ5): cải thiện nhỏ, cùng chiều**, nhưng mới đo trên 1 layer/1 ví dụ.
+### 4.2. Đánh giá trung thực
 
-**Đánh giá trung thực: chưa đủ để thành paper.** Xem chi tiết khoảng trống ở mục 5.
+Layer heterogeneity giờ đã là bằng chứng vững (quy mô đủ lớn, nhất quán). Nhưng so sánh predictor
+(mục 4.1) **có một confound đo lường cụ thể cần sửa trước khi công bố** — không phải chỉ thiếu cỡ
+mẫu như đánh giá trước đây, mà là một bất cân xứng thiết kế đã xác định rõ nguyên nhân. **Vẫn chưa
+đủ để thành paper**, nhưng khoảng cách giờ cụ thể và hẹp hơn nhiều so với đánh giá ban đầu.
 
 ## 5. Khoảng trống cần lấp trước khi công bố kết quả
 
-1. **Cỡ mẫu quá nhỏ** — cần chạy full-scale (300-500 ví dụ) như kế hoạch gốc, không phải 3-6 ví
-   dụ validation hiện tại.
+1. ~~Cỡ mẫu quá nhỏ~~ **Đã lấp (mục 4.1):** full-scale 330 ví dụ, 63.360 dòng.
 2. **Chưa có hồi quy kiểm soát confound** — kế hoạch gốc (RQ4) yêu cầu
    `R = β₀ + β₁·attention + β₂·novelty + β₃·coverage + β₄·position + β₅·‖K‖ + β₆·‖V‖ + layer effects`
    để tách bạch đóng góp của ShortConv khỏi các yếu tố gây nhiễu khác. Hiện mới so sánh 3 tập
    feature thô, chưa hồi quy có kiểm soát.
-3. **Held-out mới theo `example_id`, chưa theo loại task** — rủi ro overfit vào đặc điểm riêng của
-   3 kịch bản tổng hợp tự thiết kế.
-4. **Chưa dùng RULER thật trong pipeline** — `data/ruler.py` đã sẵn sàng nhưng
-   `run_characterization.py` mới chỉ chạy trên 3 điều kiện tổng hợp.
-5. **Chưa so sánh với baseline đã công bố** (H2O, SnapKV, PyramidKV, Ada-KV) — mới chỉ có baseline
+3. ~~Held-out mới theo example_id~~ **Đã lấp (mục 4.1):** có cả held-out theo `task_type` (14 loại).
+4. ~~Chưa dùng RULER thật~~ **Đã lấp (mục 4.1):** 180/330 ví dụ là RULER thật (13 task type NIAH/QA/CWE/FWE/VT).
+5. **[MỚI, ưu tiên cao] Attention feature dùng horizon sai** — mục 4.1 giải thích chi tiết; đây là
+   việc cần làm ngay trước khi tin kết quả "ShortConv > attention".
+6. **Chưa so sánh với baseline đã công bố** (H2O, SnapKV, PyramidKV, Ada-KV) — mới chỉ có baseline
    "attention-only top-k" tự viết.
-6. **Chỉ một họ kiến trúc (LFM2)** — claim tổng quát cho "hybrid models" cần thêm ít nhất 1 kiến
+7. **Chỉ một họ kiến trúc (LFM2)** — claim tổng quát cho "hybrid models" cần thêm ít nhất 1 kiến
    trúc khác (Jamba/Zamba/Bamba) nếu muốn khái quát hóa.
-7. **Chưa có ridge-regression cho local KV reconstructability** (feature "stretch goal" trong kế
+8. **Chưa có ridge-regression cho local KV reconstructability** (feature "stretch goal" trong kế
    hoạch gốc, `e^K, e^V` — dự đoán K/V từ ShortConv state cục bộ) — có thể là feature mạnh hơn gate
    magnitude, chưa thử.
 
@@ -190,16 +208,17 @@ token KV nào cho một prompt cụ thể, rồi serve prompt đó qua vLLM vớ
 
 ### 6.1. Ngắn hạn — hoàn thiện characterization study (mục tiêu: trả lời RQ1-RQ4 một cách đáng tin cậy)
 
-- Chạy full-scale: 300-500 ví dụ, trộn RULER (đã có loader) + 3 điều kiện tổng hợp, budget 64
-  token/layer/ví dụ, cả 6 layer. Với tốc độ đã tối ưu (~7x + multi-GPU sharding), khả thi trong
-  vài giờ thay vì cả ngày.
-- Thêm hồi quy kiểm soát confound (mục 5.2) — dùng `statsmodels` hoặc `sklearn` với feature vị trí,
+- ~~Chạy full-scale~~ **Đã xong** — 330 ví dụ (150 tổng hợp + 180 RULER), xem mục 4.1.
+- **[Ưu tiên cao nhất ngay bây giờ] Sửa horizon của attention feature** cho khớp với vùng đo regret
+  (mục 4.1, gap #5) — thêm một windowed accumulator quanh vùng câu trả lời thay vì horizon=cả
+  chuỗi, rồi chạy lại so sánh predictor để biết "ShortConv > attention" có đứng vững hay không sau
+  khi sửa bất cân xứng này.
+- Thêm hồi quy kiểm soát confound (gap #2) — dùng `statsmodels` hoặc `sklearn` với feature vị trí,
   chuẩn K/V, layer one-hot.
-- Held-out theo loại task (`condition`/`task`), không chỉ theo `example_id`.
-- Implement baseline H2O/SnapKV/PyramidKV thật (không chỉ "attention-only top-k" tự viết) để so
-  sánh công bằng — `KVCache-Factory` là template tham khảo tốt nhất.
-- Thử feature "local KV reconstructability" (ridge regression K/V từ ShortConv state) như một
-  ứng viên mạnh hơn gate magnitude.
+- Implement baseline H2O/SnapKV/PyramidKV thật (gap #6) để so sánh công bằng hơn "attention-only
+  top-k" tự viết — `KVCache-Factory` là template tham khảo tốt nhất.
+- Thử feature "local KV reconstructability" (gap #8, ridge regression K/V từ ShortConv state) như
+  một ứng viên mạnh hơn gate magnitude.
 
 ### 6.2. Trung hạn — nếu kết quả full-scale xác nhận tín hiệu dương
 
@@ -213,12 +232,27 @@ token KV nào cho một prompt cụ thể, rồi serve prompt đó qua vLLM vớ
 
 ### 6.3. Dài hạn — nếu kết quả trung hạn vẫn tích cực
 
-- Port policy đã kiểm chứng sang vLLM. Đã xác nhận khả thi (mục 3, `experiments/vllm_check/`):
-  dùng `logical_mask_mod` trên module Attention (`FlexAttentionImpl`, cần backend
-  `FLEX_ATTENTION`, tắt full CUDA graph nếu muốn mask khác nhau theo layer) để áp policy đã quyết
-  định offline — đo throughput/latency thật so với full-KV. Vẫn cần cẩn thận với đúng loại bug
-  đồng bộ host-device đã gặp ở mục 3 khi viết code Python xung quanh (worse: vLLM phục vụ nhiều
-  request đồng thời, chi phí sync nhân theo số request).
+- Port policy đã kiểm chứng sang vLLM. **Đã thử nghiệm thực tế** (không chỉ khả thi lý thuyết) —
+  xem `experiments/vllm_check/README.md` mục "Phase-2 prototype" để có chi tiết đầy đủ. Tóm tắt
+  kết quả (5 lần chạy, LFM2-350M, dùng `logical_mask_mod` + `BlockSparsityHint`):
+  - **Cơ chế đúng đắn được xác nhận**: eviction thật, giữ nguyên vị trí, verify trên generation
+    thật (không chỉ forward pass đơn lẻ); giữ đúng ở retention vừa phải (50% uniform), sai ở
+    retention gắt (20% uniform, hoặc 15% cho các layer sau dù đã bảo vệ layer 2) — đúng hướng dự
+    đoán từ characterization study, dù tỉ lệ "an toàn" đo trên tập khác không tự động chuyển sang
+    ví dụ mới.
+  - **Chưa đạt tốc độ nhanh hơn** ở bất kỳ cấu hình nào đã thử — kể cả ở context dài gấp 5 lần
+    (13,137 token, dùng dữ liệu trace thật `experiments/data/trace-round1.jsonl`), loại trừ giả
+    thuyết "cần context dài hơn". Nguyên nhân nhiều khả năng: mask khác nhau theo layer bắt buộc
+    tắt hẳn full CUDA graph (`enforce_eager=True`), chi phí mất đi từ đó lớn hơn nhiều so với phần
+    tiết kiệm compute từ evict KV, ít nhất ở quy mô 350M.
+  - Việc tiếp theo nếu muốn theo đuổi: thử `PIECEWISE` cudagraph mode thay vì tắt hẳn, profile
+    bằng `torch.profiler` để xác nhận `BlockSparsityHint` có thực sự bỏ qua compute hay chỉ thêm
+    overhead Python, và thử ở model lớn hơn (1.2B+) nơi attention chiếm tỉ trọng compute cao hơn.
+  - Một bug thật đã tìm và sửa giữa chừng: check độ chính xác ban đầu lặp qua từng **ký tự** của
+    đáp án thay vì so cả chuỗi, gây false positive — bài học: luôn xem trực tiếp text sinh ra,
+    không chỉ tin vào boolean tóm tắt.
+  - Vẫn cần cẩn thận với đúng loại bug đồng bộ host-device đã gặp ở mục 3 khi viết code Python
+    xung quanh (worse: vLLM phục vụ nhiều request đồng thời, chi phí sync nhân theo số request).
 - Nếu RQ2-RQ4 cho kết quả âm (ShortConv không có giá trị gia tăng sau kiểm soát), chuyển hướng
   sang: (a) local KV reconstructability thay gate magnitude, (b) dùng thống kê ShortConv tổng hợp
   chỉ để phân bổ ngân sách theo layer (không chọn từng token), (c) kết hợp key/value geometry

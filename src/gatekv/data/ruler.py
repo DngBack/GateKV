@@ -32,6 +32,17 @@ def build_prompt(context: str, question: str, answer_prefix: str) -> str:
     return f"{context}\n\n{question}\n\n{answer_prefix}"
 
 
+def build_eval_text(example: RulerExample) -> tuple[str, int, int]:
+    """Appends the actual answer to `example.prompt` (context + question + answer_prefix). The
+    bare prompt alone has no downstream token whose prediction depends on the needle — the same
+    issue found and fixed for the synthetic generators (see synthetic.build_eval_text). Returns
+    (full_text, answer_char_start, answer_char_end) for the *first* listed answer string."""
+    answer = example.answer[0]
+    answer_char_start = len(example.prompt) + 1
+    full_text = f"{example.prompt} {answer}"
+    return full_text, answer_char_start, answer_char_start + len(answer)
+
+
 def token_length_histogram(
     tokenizer: PreTrainedTokenizerBase,
     config: str = "4096",
